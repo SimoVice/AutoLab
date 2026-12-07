@@ -109,3 +109,24 @@ def test_round_mount_fit_edit_preserves_owned_shaft_and_export_envelope():
     assert body.is_inside((spec.shaft_x-6.17, 6, 0))
     with pytest.raises(ValueError, match="cannot"):
         MountSpec(**{**dims, "outside_diameter_mm": 18})
+
+
+def test_tight_collar_keeps_requested_material_and_fits_short_catalog_screw():
+    from app.bom_engine import build_complete_bom
+    from app.concept_agent import attach_concept
+    from app.domain import apply_update
+
+    spec = MountSpec(stem_diameter_mm=20, free_bore_diameter_mm=20.4, thread_diameter_mm=6,
+                     thread_pitch_mm=1, outside_diameter_mm=42, axial_length_mm=18,
+                     print_material="unfilled nylon")
+    assert spec.screw_length == 8 and spec.seat_z < 0
+    old = new_project()
+    project = attach_concept(old, apply_update(old, {"workflow_kind": "general"}),
+                             compile_concept(spec.proposal()))
+    lines = build_complete_bom(project)["lines"]
+    body = next(line for line in lines if line["group_id"] == "concept-" + BODY)
+    assert body["specs"]["material"] == spec.print_material
+    assert body["line_total"] is None and body["resolution_status"] == "fabricate"
+    tools = planning_tool_schemas(ToolContext(project, "Revise the free bore to 20.45 mm."))
+    assert {t["function"]["name"] for t in tools} == {"inspect_project_state",
+                                                      "configure_threaded_mount"}

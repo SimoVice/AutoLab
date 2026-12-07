@@ -21,7 +21,7 @@ from app.part_choices import (
     required_amount,
     requirement_signature,
 )
-from app.print_estimator import estimate_fdm_part
+from app.print_estimator import MATERIAL_SPECS, estimate_fdm_part
 from app.supplier_apis import (
     UNAVAILABLE_STATES,
     SupplierApiError,
@@ -628,9 +628,19 @@ def _concept_bom_lines(
                 and "circuit" not in description.split() and primitives
                 and all(p.get("finish") in {"polymer", "accent"} for p in primitives)):
             x, y, z = component["size_mm"]
+            material = (component.get("threaded_mount") or {}).get("print_material") or "PETG"
+            if material.strip().upper() not in MATERIAL_SPECS:
+                line = _open_requirement(part, currency, f"concept-{key}", [key])
+                line.update(line_id=f"print:{key}", kind="3d_printed", category="3d_printed",
+                            resolution_status="fabricate", availability="In-house fabrication",
+                            specs={"kind": "printed_part", "material": material,
+                                   "bounding_box_mm": [x, z, y]},
+                            notes=f"No filament estimate is available for {material}.")
+                lines.append(line)
+                continue
             lines.append(_printed_line(
                 key, name, [x, z, y], group_id=f"concept-{key}",
-                quantity=part.get("quantity", 1), material="PETG", lab_profile=lab_profile,
+                quantity=part.get("quantity", 1), material=material, lab_profile=lab_profile,
                 currency=currency, fx_rates=fx_rates, role_note=part.get("role") or "",
             ))
             continue

@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from math import sqrt
 from threading import RLock
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -57,6 +57,13 @@ class MountDimensions(BaseModel):
         return self
 
 
+class CollarLayout(NamedTuple):
+    offset: float
+    seat: float
+    split: float
+    length: float
+
+
 class MountSpec(MountDimensions):
     catalog_version: Literal["0.4.0"] = "0.4.0"
 
@@ -76,45 +83,54 @@ class MountSpec(MountDimensions):
     def shaft_x(self):
         # Reserve the same two ears and shaft datum for every supported catalog member.
         if self.outside_diameter_mm:
-            return -(self.bore_radius + self.head_radius + .25)
+            return -self.collar_layout.offset
         return -(self.bore_radius + 11)
 
     @property
     def depth(self):
         return self.axial_length_mm or max(22.0, self.stem_diameter_mm + 8)
 
-    def chord_height(self, radius):
-        """Vertical room at the outside edge of a feature on the transverse screw axis."""
-        square = (self.outside_diameter_mm / 2) ** 2 - (abs(self.shaft_x) + radius) ** 2
-        if square <= 0:
-            raise ValueError("The screw head and stem bore cannot fit inside this collar diameter.")
-        return sqrt(square)
+    @cached_property
+    def collar_layout(self):
+        radius = self.outside_diameter_mm / 2
+        diameter = self.thread_diameter_mm
+        shortest = {3: 5, 4: 6, 5: 8, 6: 8, 8: 10, 10: 16}[diameter]
+        ear = max(1.5, .4 * diameter)
+        minimum = max(shortest, ear + _SLIT + 4*self.thread_pitch_mm)
+        # Try the roomier position first. Bound the entire head and the screw tip
+        # by their farthest radial corners in the requested cylindrical envelope.
+        for radial_gap, edge_gap in ((.25, .15), (.15, .08), (.10, .08)):
+            offset = self.bore_radius + self.head_radius + radial_gap
+            if offset + self.head_radius >= radius:
+                continue
+            head_room = sqrt(radius**2 - (offset + self.head_radius)**2)
+            seat = min(self.bore_radius/2, head_room - diameter - edge_gap)
+            split = seat - ear - _SLIT/2
+            if abs(split) + _SLIT/2 >= self.bore_radius:
+                continue
+            maximum = seat + sqrt(radius**2 - (offset + diameter/2)**2) - edge_gap
+            lengths = [n for n in (5, 6, 8, 10, 12, 16, 20) if minimum <= n <= maximum]
+            if lengths:
+                return CollarLayout(offset, seat, split, lengths[-1])
+        raise ValueError("The collar cannot fit the stem, recessed head and engaged catalog screw.")
 
     @property
     def seat_z(self):
         if not self.outside_diameter_mm:
             return _HEIGHT / 2
-        return min(self.bore_radius / 2, self.chord_height(self.head_radius)
-                   - self.thread_diameter_mm - .15)
+        return self.collar_layout.seat
 
     @property
     def split_z(self):
         if not self.outside_diameter_mm:
             return 0.
-        return self.seat_z - max(1.5, .4 * self.thread_diameter_mm) - _SLIT / 2
+        return self.collar_layout.split
 
     @property
     def screw_length(self):
         if not self.outside_diameter_mm:
             return _LENGTH
-        maximum = self.seat_z + self.chord_height(self.thread_diameter_mm / 2) - .15
-        # Check the minimum catalog length and allow full helical turns below the split.
-        shortest = {3: 5, 4: 6, 5: 8, 6: 8, 8: 10, 10: 16}[self.thread_diameter_mm]
-        minimum = max(shortest, self.seat_z - self.split_z + _SLIT/2 + 4*self.thread_pitch_mm)
-        choices = [n for n in (5, 6, 8, 10, 12, 16, 20) if minimum <= n <= maximum]
-        if not choices:
-            raise ValueError("The collar cannot seat a catalog screw with sufficient engagement.")
-        return choices[-1]
+        return self.collar_layout.length
 
     @model_validator(mode="after")
     def verify_fit(self):
@@ -123,9 +139,7 @@ class MountSpec(MountDimensions):
         if self.depth < 2 * self.head_radius + .5:
             raise ValueError("The available axial length is too short for the screw head.")
         if self.outside_diameter_mm:
-            if abs(self.split_z) + _SLIT/2 >= self.bore_radius:
-                raise ValueError("The split cannot reach the bore within this envelope.")
-            self.screw_length
+            _ = self.collar_layout
         return self
 
     @property

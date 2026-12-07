@@ -668,6 +668,11 @@ def openai_tool_schemas(
 def planning_tool_schemas(ctx: ToolContext) -> list[dict[str, Any]]:
     """Offer planning tools, the selected design adapter and any tools requested this turn."""
     recipe = (ctx.project.get("concept_design") or {}).get("proposal") or {}
+    if (recipe.get("threaded_mount") and _mount_dimension_edit(ctx.user_message)
+            and not design_routes.has_metric_thread(ctx.user_message)):
+        return openai_tool_schemas(ctx.project, ctx.lab_profile, names=ctx.loaded_tools | {
+            "inspect_project_state", "configure_threaded_mount",
+        })
     if recipe.get("threaded_mount") and (design_routes.requested_metric_threads(ctx.user_message)
                                          or _mount_dimension_edit(ctx.user_message)):
         return openai_tool_schemas(ctx.project, ctx.lab_profile, names=ctx.loaded_tools | {
@@ -2040,6 +2045,9 @@ async def _tool_develop_custom_equipment(
 
 
 def _mount_dimension_edit(message):
+    if not re.search(r"\b(?:adjust|set|change|revise|increase|reduce|enlarge|resize|update|make|"
+                     r"porta|cambia|modifica|aumenta|riduci|allarga)\b", message, re.I):
+        return False
     if not re.search(r"\b(?:bore|shaft|rod|stem|post|collar|diameter|length|clearance|"
                      r"gioco|foro|diametro|gambo|lunghezza|stelo)\b", message, re.I):
         return False
