@@ -905,8 +905,10 @@ def compile_concept(proposal: ConceptProposal | dict, workspace_width_mm=None,
         ],
     }
     if proposal.threaded_mount:
+        mount = proposal.threaded_mount
+        allowance = 2 * mount.bore_radius - mount.stem_diameter_mm
         design['limits'] = [
-            'The clamp has a 0.2 mm diametral stem allowance and a 1.2 mm split. '
+            f'The clamp has a {allowance:g} mm diametral stem allowance and a 1.2 mm split. '
             'Its lower ear follows the installed screw with 0.025 mm nominal radial relief.',
             'The ISO 4762 screw is built from the pinned bd_warehouse catalog. '
             'The clamp is custom. STEP and meshes use the same detailed solids.',

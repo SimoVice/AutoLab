@@ -471,6 +471,10 @@ _METRIC_THREAD = re.compile(
 )
 
 
+def has_metric_thread(message):
+    return bool(_METRIC_THREAD.search(message))
+
+
 def requested_metric_threads(message):
     from app.part_choices import _affirmative
 

@@ -427,7 +427,9 @@ _TOOL_SPECS: list[tuple[str, str, type[BaseModel]]] = [
     ("configure_threaded_mount",
      "Fit or revise a detailed open-catalog ISO 4762 screw in a split shaft/stem support. "
      "Use the measured stem diameter and the user's requested metric thread diameter and pitch. "
-     "This makes an exportable local mounting interface; the full stand height may remain open.",
+     "For a collar, pass the available outside diameter and axial length, free bore target "
+     "(midpoint of an acceptable range), owned device and print material. On edits retain the "
+     "installed metric screw unless changed. Omit optional dimensions the user has not supplied.",
      MountDimensions),
     ("choose_design_route", "Record one explicitly chosen option and any new measurements. "
      "Set make_passive_fixture to build a freestanding locating base or holder in this call. "
@@ -666,7 +668,8 @@ def openai_tool_schemas(
 def planning_tool_schemas(ctx: ToolContext) -> list[dict[str, Any]]:
     """Offer planning tools, the selected design adapter and any tools requested this turn."""
     recipe = (ctx.project.get("concept_design") or {}).get("proposal") or {}
-    if recipe.get("threaded_mount") and design_routes.requested_metric_threads(ctx.user_message):
+    if recipe.get("threaded_mount") and (design_routes.requested_metric_threads(ctx.user_message)
+                                         or _mount_dimension_edit(ctx.user_message)):
         return openai_tool_schemas(ctx.project, ctx.lab_profile, names=ctx.loaded_tools | {
             "load_tools", "inspect_project_state", "configure_threaded_mount",
         })
@@ -2036,6 +2039,16 @@ async def _tool_develop_custom_equipment(
     )
 
 
+def _mount_dimension_edit(message):
+    if not re.search(r"\b(?:bore|shaft|rod|stem|post|collar|diameter|length|clearance|"
+                     r"gioco|foro|diametro|gambo|lunghezza|stelo)\b", message, re.I):
+        return False
+    for match in re.finditer(r"\d+(?:[.,]\d+)?\s*mm\b", message, re.I):
+        if _affirmative(match.group(), message):
+            return True
+    return False
+
+
 async def _tool_threaded_mount(args: MountDimensions, ctx: ToolContext) -> ToolResult:
     from starlette.concurrency import run_in_threadpool
 
@@ -2044,18 +2057,22 @@ async def _tool_threaded_mount(args: MountDimensions, ctx: ToolContext) -> ToolR
     from app.threaded_mount import build_mount
 
     tool = "configure_threaded_mount"
-    args = MountSpec(**args.model_dump())
     old = ctx.project
     design = old.get("concept_design") or {}
     prior = (design.get("proposal") or {}).get("threaded_mount")
+    args = MountSpec.model_validate({**(prior or {}), **args.model_dump(exclude_none=True)})
     if (any(old.get(k) for k in ("standalone_fixture", "bench_station", "engineering_design",
                                  "upstream_project", "cad_instances"))
             or state_for(old).get("selected_platform_id")
             or (old.get("workflow") or {}).get("kind") == "liquid_preparation"
             or design and (not prior or {c["key"] for c in design["components"]} != {BODY, SCREW})):
         return _fail(tool, "inspecting", "An existing assembly requires an explicit mating frame.")
-    if ((args.thread_diameter_mm, args.thread_pitch_mm)
-            not in design_routes.requested_metric_threads(ctx.user_message)):
+    designation = (args.thread_diameter_mm, args.thread_pitch_mm)
+    existing_screw = prior and designation == (
+        prior["thread_diameter_mm"], prior["thread_pitch_mm"])
+    if (designation not in design_routes.requested_metric_threads(ctx.user_message)
+            and not (existing_screw and not design_routes.has_metric_thread(ctx.user_message)
+                     and _mount_dimension_edit(ctx.user_message))):
         return _fail(tool, "inspecting", "Use the metric thread requested in the current message.")
     options = (old.get("design_plan") or {}).get("options", [])
     recorded = {float(m["value"].replace(",", ".")) for opt in options
@@ -2064,12 +2081,12 @@ async def _tool_threaded_mount(args: MountDimensions, ctx: ToolContext) -> ToolR
                 and re.fullmatch(r"\d+(?:[.,]\d+)?", m["value"])}
     if prior:
         recorded = {prior["stem_diameter_mm"]}
-    if recorded and recorded != {args.stem_diameter_mm}:
+    if recorded and not prior and recorded != {args.stem_diameter_mm}:
         return _fail(tool, "inspecting", "The mounting stem must match the saved measurement.")
-    if not recorded:
+    if not recorded or recorded != {args.stem_diameter_mm}:
         printed = re.escape(f"{args.stem_diameter_mm:g}").replace(r"\.", "[.,]")
         diameter = printed + (r"(?:[.,]0+)?" if args.stem_diameter_mm.is_integer() else "0*")
-        stem = r"(?:stem|shaft|rod|gambo|stelo|albero)"
+        stem = r"(?:stem|shaft|rod|post|tube|gambo|stelo|albero)"
         measurement = rf"(?<![\d.,]){diameter}\s*mm\b"
         if not re.search(rf"{stem}\b[^.;\n]{{0,32}}{measurement}|"
                          rf"{measurement}[^.;\n]{{0,24}}\b{stem}", ctx.user_message, re.I):
@@ -2086,7 +2103,7 @@ async def _tool_threaded_mount(args: MountDimensions, ctx: ToolContext) -> ToolR
     changed = updated != old
     ctx.project = updated
     ctx.mutated |= changed
-    message = (f"Fitted the detailed {args.designation} × 20 mm catalog screw and matching tapped "
+    message = (f"Fitted the {args.designation} × {args.screw_length:g} mm catalog screw and tapped "
                f"clamp for the {args.stem_diameter_mm:g} mm stem. STEP and STL are in Assembly.")
     run = {"kind": tool, "status": "accepted", "message": message}
     ctx.action_runs.append(run)

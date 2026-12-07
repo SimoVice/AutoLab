@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import lru_cache
+from math import sqrt
 from threading import RLock
 from typing import Literal
 
@@ -38,6 +39,16 @@ class MountDimensions(BaseModel):
     stem_diameter_mm: float = Field(ge=3, le=50)
     thread_diameter_mm: float = Field(ge=3, le=10)
     thread_pitch_mm: float = Field(ge=.5, le=1.5)
+    free_bore_diameter_mm: float | None = Field(default=None, gt=0, le=55,
+                                                exclude_if=lambda v: v is None)
+    outside_diameter_mm: float | None = Field(default=None, gt=0, le=150,
+                                              exclude_if=lambda v: v is None)
+    axial_length_mm: float | None = Field(default=None, gt=0, le=100,
+                                          exclude_if=lambda v: v is None)
+    owned_part: str | None = Field(default=None, min_length=1, max_length=120,
+                                   exclude_if=lambda v: v is None)
+    print_material: str | None = Field(default=None, min_length=1, max_length=50,
+                                       exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def supported_fastener(self):
@@ -59,16 +70,63 @@ class MountSpec(MountDimensions):
 
     @property
     def bore_radius(self):
-        return (self.stem_diameter_mm + .2) / 2
+        return (self.free_bore_diameter_mm or self.stem_diameter_mm + .2) / 2
 
     @property
     def shaft_x(self):
         # Reserve the same two ears and shaft datum for every supported catalog member.
+        if self.outside_diameter_mm:
+            return -(self.bore_radius + self.head_radius + .25)
         return -(self.bore_radius + 11)
 
     @property
     def depth(self):
-        return max(22.0, self.stem_diameter_mm + 8)
+        return self.axial_length_mm or max(22.0, self.stem_diameter_mm + 8)
+
+    def chord_height(self, radius):
+        """Vertical room at the outside edge of a feature on the transverse screw axis."""
+        square = (self.outside_diameter_mm / 2) ** 2 - (abs(self.shaft_x) + radius) ** 2
+        if square <= 0:
+            raise ValueError("The screw head and stem bore cannot fit inside this collar diameter.")
+        return sqrt(square)
+
+    @property
+    def seat_z(self):
+        if not self.outside_diameter_mm:
+            return _HEIGHT / 2
+        return min(self.bore_radius / 2, self.chord_height(self.head_radius)
+                   - self.thread_diameter_mm - .15)
+
+    @property
+    def split_z(self):
+        if not self.outside_diameter_mm:
+            return 0.
+        return self.seat_z - max(1.5, .4 * self.thread_diameter_mm) - _SLIT / 2
+
+    @property
+    def screw_length(self):
+        if not self.outside_diameter_mm:
+            return _LENGTH
+        maximum = self.seat_z + self.chord_height(self.thread_diameter_mm / 2) - .15
+        # Check the minimum catalog length and allow full helical turns below the split.
+        shortest = {3: 5, 4: 6, 5: 8, 6: 8, 8: 10, 10: 16}[self.thread_diameter_mm]
+        minimum = max(shortest, self.seat_z - self.split_z + _SLIT/2 + 4*self.thread_pitch_mm)
+        choices = [n for n in (5, 6, 8, 10, 12, 16, 20) if minimum <= n <= maximum]
+        if not choices:
+            raise ValueError("The collar cannot seat a catalog screw with sufficient engagement.")
+        return choices[-1]
+
+    @model_validator(mode="after")
+    def verify_fit(self):
+        if self.bore_radius * 2 < self.stem_diameter_mm:
+            raise ValueError("The unloaded bore is smaller than the measured shaft.")
+        if self.depth < 2 * self.head_radius + .5:
+            raise ValueError("The available axial length is too short for the screw head.")
+        if self.outside_diameter_mm:
+            if abs(self.split_z) + _SLIT/2 >= self.bore_radius:
+                raise ValueError("The split cannot reach the bore within this envelope.")
+            self.screw_length
+        return self
 
     @property
     def left(self):
@@ -76,26 +134,43 @@ class MountSpec(MountDimensions):
 
     def components(self):
         right = 12.0
-        return [
+        parts = [
             dict(key=BODY, name="Split stem clamp", role="Support for the measured round stem.",
                  primitives=[dict(shape="box", size_mm=[right-self.left, self.depth, _HEIGHT],
                                   center_mm=[(right+self.left)/2, self.depth/2, 0],
                                   finish="polymer")], source_id=None,
                  assembly="Slide the stem through the bore before tightening the split ears.",
                  check=f"Check the {2*self.bore_radius:g} mm free bore and the tapped lower ear."),
-            dict(key=SCREW, name=f"ISO 4762 {self.designation} × {_LENGTH:g} mm screw",
+            dict(key=SCREW, name=f"ISO 4762 {self.designation} × {self.screw_length:g} mm screw",
                  role="Catalog screw crossing the split and engaging the threaded lower ear.",
-                 parent_key=BODY, placement_mm=[0, self.depth/2-self.head_radius, _HEIGHT/2],
+                 parent_key=BODY, placement_mm=[0, self.depth/2-self.head_radius, self.seat_z],
                  primitives=[dict(shape="cylinder", axis="z", finish="steel",
                                   size_mm=[2*self.head_radius, 2*self.head_radius,
-                                           _LENGTH+self.thread_diameter_mm],
+                                           self.screw_length+self.thread_diameter_mm],
                                   center_mm=[0, self.head_radius,
-                                             (self.thread_diameter_mm-_LENGTH)/2])],
+                                             (self.thread_diameter_mm-self.screw_length)/2])],
                  source_id=CATALOG["id"], assembly="Seat the head against the clearance ear.",
                  check="Check shank diameter and successive thread crests below the head."),
         ]
+        if self.outside_diameter_mm:
+            diameter = self.outside_diameter_mm
+            parts[0].update(name="Printed split shaft collar", primitives=[dict(
+                shape="cylinder", axis="y", size_mm=[diameter, self.depth, diameter],
+                center_mm=[self.shaft_x, self.depth/2, 0], finish="polymer")])
+            parts[0]["check"] += (f" Check the {diameter:g} mm outer diameter, "
+                                  f"{self.depth:g} mm axial length and free split travel.")
+        if self.owned_part or self.print_material:
+            owner = self.owned_part or "existing shaft"
+            material = self.print_material or "the selected material"
+            parts[0]["role"] = f"Clamp for {owner} with a {self.stem_diameter_mm:g} mm shaft."
+            parts[0]["assembly"] = (f"Print the clamp in {material} with the bore axis vertical. "
+                                    f"Deburr the bore and tighten gradually on {owner}.")
+        return parts
 
     def proposal(self):
+        question = ("Check the printed bore, grip and shaft surface on a sample first."
+                    if self.outside_diameter_mm else
+                    "The support-to-base position and contact height require measurement.")
         return dict(
             title="Threaded stem support", overview="Split clamp with an installed catalog screw.",
             threaded_mount=self.model_dump(), components=self.components(),
@@ -105,17 +180,20 @@ class MountSpec(MountDimensions):
             software=dict(controller="Manual clamp", interfaces=[],
                           setup=["Install the clamp on the measured stem."],
                           checks=["Verify alignment and clamping force on the physical assembly."]),
-            open_questions=["The support-to-base position and contact height require measurement."],
+            open_questions=[question],
         )
 
 
 @lru_cache(maxsize=6)
-def _catalog_screw(diameter, pitch):
+def _catalog_screw(diameter, pitch, length):
     from bd_warehouse.fastener import SocketHeadCapScrew
 
-    source = SocketHeadCapScrew(f"M{diameter:g}-{pitch:g}", _LENGTH, "iso4762", simple=False)
+    source = SocketHeadCapScrew(f"M{diameter:g}-{pitch:g}", length, "iso4762", simple=False)
     core, *thread = source.solids()
     merged = core.fuse(*thread)
+    if len(merged.solids()) != 1 or not merged.is_valid:
+        # Some catalog thread ends meet the core within OCCT's sewing tolerance.
+        merged = core.fuse(*thread, tol=.0001)
     if len(merged.solids()) != 1 or not merged.is_valid:
         raise ValueError("The catalog screw did not produce one valid threaded solid.")
     return merged.solids()[0]
@@ -125,30 +203,47 @@ def _catalog_screw(diameter, pitch):
 def _local_solid(spec, key):
     from build123d import Matrix, Plane, Solid
 
-    screw = _catalog_screw(spec.thread_diameter_mm, spec.thread_pitch_mm)
+    screw = _catalog_screw(spec.thread_diameter_mm, spec.thread_pitch_mm, spec.screw_length)
     if key == SCREW:
         return screw.translate((0, spec.head_radius, 0))
     if key != BODY:
         raise ValueError("Unknown threaded mount member.")
-    stock = Solid.make_box(12 - spec.left, spec.depth, _HEIGHT).translate(
-        (spec.left, 0, -_HEIGHT / 2))
+    if spec.outside_diameter_mm:
+        reach = spec.outside_diameter_mm / 2
+        stock = Solid.make_cylinder(reach, spec.depth,
+                                    Plane(origin=(spec.shaft_x, 0, 0), z_dir=(0, 1, 0)))
+    else:
+        reach = 12.
+        stock = Solid.make_box(12 - spec.left, spec.depth, _HEIGHT).translate(
+            (spec.left, 0, -_HEIGHT / 2))
     bore = Solid.make_cylinder(spec.bore_radius, spec.depth + 2,
                                Plane(origin=(spec.shaft_x, -1, 0), z_dir=(0, 1, 0)))
-    slit = Solid.make_box(13 - spec.shaft_x, spec.depth + 2, _SLIT).translate(
-        (spec.shaft_x, -1, -_SLIT / 2))
-    clearance = Solid.make_cylinder(spec.thread_diameter_mm/2 + .3, _HEIGHT/2 + 1).translate(
-        (0, spec.depth/2, 0))
+    slit = Solid.make_box(reach + 1 - spec.shaft_x, spec.depth + 2, _SLIT).translate(
+        (spec.shaft_x, -1, spec.split_z - _SLIT / 2))
+    clearance = Solid.make_cylinder(spec.thread_diameter_mm/2 + .3,
+                                    spec.seat_z - spec.split_z + 1).translate(
+        (0, spec.depth/2, spec.split_z))
     # Scale only XY about the screw axis. This preserves both pitch and installed
     # helical phase. The cutter only touches the lower ear below the opened slit.
     scale = 1 + 2 * _RADIAL_RELIEF / spec.thread_diameter_mm
     cutter = screw.transform_geometry(Matrix([[scale, 0, 0, 0], [0, scale, 0, 0],
                                                [0, 0, 1, 0], [0, 0, 0, 1]]))
-    lower = Solid.make_box(24, 24, _HEIGHT/2 + 1).translate((-12, -12, -_HEIGHT-1))
+    bottom = -spec.screw_length - 1 if spec.outside_diameter_mm else -_HEIGHT - 1
+    lower = Solid.make_box(24, 24, spec.split_z - spec.seat_z - bottom).translate(
+        (-12, -12, bottom))
     taps = cutter.intersect(lower).solids()
     if len(taps) != 1:
         raise ValueError("The lower ear needs one continuous thread cutter.")
-    tap = taps[0].translate((0, spec.depth/2, _HEIGHT/2))
-    body = stock.cut(bore, slit, clearance, tap)
+    tap = taps[0].translate((0, spec.depth/2, spec.seat_z))
+    cuts = [bore, slit, clearance, tap]
+    if spec.outside_diameter_mm:
+        cuts.append(Solid.make_cylinder(spec.head_radius + .2, 2*reach).translate(
+            (0, spec.depth/2, spec.seat_z)))
+        # Open the tap pilot through the far side, leaving relief beyond the screw tip.
+        cuts.append(Solid.make_cylinder((spec.thread_diameter_mm-spec.thread_pitch_mm)/2,
+                                        reach + spec.split_z + 1).translate(
+            (0, spec.depth/2, -reach-1)))
+    body = stock.cut(*cuts)
     if len(body.solids()) != 1 or not body.is_valid:
         raise ValueError("The tapped clamp did not produce one valid solid.")
     return body.solids()[0]

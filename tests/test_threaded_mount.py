@@ -75,3 +75,37 @@ def test_exports_contain_installed_threaded_solids(tmp_path, diameter, pitch):
         ]
         assert any(occupancy) and not all(occupancy)
         assert occupancy[8:] == occupancy[:-8]
+
+
+def test_round_mount_fit_edit_preserves_owned_shaft_and_export_envelope():
+    pytest.importorskip("bd_warehouse")
+    from app.threaded_mount import component_body
+
+    ctx = ToolContext(new_project(), "Print a collar with an M4 × 0.7 screw for the 12 mm stem.")
+    dims = dict(stem_diameter_mm=12, thread_diameter_mm=4, thread_pitch_mm=.7,
+                outside_diameter_mm=28, axial_length_mm=12, free_bore_diameter_mm=12.18,
+                owned_part="optical post", print_material="PETG")
+    result = asyncio.run(execute_tool("configure_threaded_mount", dims, ctx))
+    assert result.ok, result.summary
+    saved, _ = restore_snapshot(make_snapshot(ctx.project, []))
+    update = ToolContext(saved, "Change the free bore to 12.32 mm.")
+    updated = {k: dims[k] for k in ("stem_diameter_mm", "thread_diameter_mm", "thread_pitch_mm")}
+    result = asyncio.run(execute_tool("configure_threaded_mount",
+                                      {**updated, "free_bore_diameter_mm": 12.32}, update))
+    assert result.ok and result.mutated
+    proposed = update.project["concept_design"]["proposal"]["threaded_mount"]
+    assert {**proposed, "free_bore_diameter_mm": 12.18} == MountSpec(**dims).model_dump()
+    spec = MountSpec.model_validate(proposed)
+    body = component_body(spec, BODY)
+    screw = component_body(spec, SCREW).translate((0, spec.depth/2-spec.head_radius, spec.seat_z))
+    assert all(b.is_valid and len(b.solids()) == 1 for b in (body, screw))
+    intersection = body.intersect(screw)
+    assert not intersection or not intersection.solids()
+    for part in (body, screw):
+        for vertex in part.tessellate(.03)[0]:
+            assert (vertex.X-spec.shaft_x)**2 + vertex.Z**2 <= (14+.005)**2
+            assert -.005 <= vertex.Y <= 12.005
+    assert not body.is_inside((spec.shaft_x-6.15, 6, 0))
+    assert body.is_inside((spec.shaft_x-6.17, 6, 0))
+    with pytest.raises(ValueError, match="cannot"):
+        MountSpec(**{**dims, "outside_diameter_mm": 18})
