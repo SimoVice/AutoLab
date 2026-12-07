@@ -2078,7 +2078,21 @@ async def _tool_threaded_mount(args: MountDimensions, ctx: ToolContext) -> ToolR
     designation = (args.thread_diameter_mm, args.thread_pitch_mm)
     existing_screw = prior and designation == (
         prior["thread_diameter_mm"], prior["thread_pitch_mm"])
-    if (designation not in design_routes.requested_metric_threads(ctx.user_message)
+    requested = design_routes.requested_metric_threads(ctx.user_message)
+    # A follow-up supplying the fit envelope can complete the preceding screw request.
+    # Never carry a historical size into a replacement, refusal or ambiguous screw choice.
+    changed_fastener = r"\b(?:M\s*\d+|screw|bolt|thread|vite|filetto|instead|cancel|annulla)"
+    fit_dimension = r"\b(?:bore|diameter|length|foro|diametro|lunghezza)\b"
+    if (not prior and (old.get("design_plan") or {}).get("options")
+            and not re.search(changed_fastener, ctx.user_message, re.I)
+            and re.search(fit_dimension, ctx.user_message, re.I)
+            and re.search(r"\d\s*mm\b", ctx.user_message, re.I)):
+        last_user = next((h["content"] for h in reversed(ctx.history)
+                          if h["role"] == "user" and h["content"] != ctx.user_message), "")
+        earlier = design_routes.requested_metric_threads(last_user)
+        if len(earlier) == 1:
+            requested = earlier
+    if (designation not in requested
             and not (existing_screw and not design_routes.has_metric_thread(ctx.user_message)
                      and _mount_dimension_edit(ctx.user_message))):
         return _fail(tool, "inspecting", "Use the metric thread requested in the current message.")

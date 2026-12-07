@@ -87,6 +87,9 @@ def test_round_mount_fit_edit_preserves_owned_shaft_and_export_envelope():
                 owned_part="optical post", print_material="PETG")
     result = asyncio.run(execute_tool("configure_threaded_mount", dims, ctx))
     assert result.ok, result.summary
+    axes = ctx.project["design"]["spatial_fit"]["axes"]
+    assert [axis["body_mm"] for axis in axes.values()] == [28, 28, 12]
+    assert axes["width_mm"]["required_mm"] == 68
     saved, _ = restore_snapshot(make_snapshot(ctx.project, []))
     update = ToolContext(saved, "Change the free bore to 12.32 mm.")
     updated = {k: dims[k] for k in ("stem_diameter_mm", "thread_diameter_mm", "thread_pitch_mm")}

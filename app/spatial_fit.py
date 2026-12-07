@@ -198,6 +198,16 @@ def _resolve_subject_and_body(
         concept = project["concept_design"]
         foot = concept.get("footprint_mm") or [0.0, 0.0]
         span = _bounds_span_wdh(concept.get("bounds_mm"))
+        if span and not candidate_footprint:
+            # The layout footprint includes space around the swept geometry. Keep it in the
+            # workspace requirement without reporting that empty space as part of the machine.
+            layout = tuple(
+                (axis, f"layout_{axis}", float(planned) - physical,
+                 "Space reserved around the components in the concept layout.")
+                for axis, planned, physical in zip(("width_mm", "depth_mm"), foot, span)
+                if float(planned) > physical
+            )
+            return "concept_design", span, (*CONCEPT_DESIGN_CLEARANCE_SPECS, *layout)
         width = float(candidate_footprint.get("width_mm", foot[0])) if candidate_footprint else (
             float(foot[0])
         )
